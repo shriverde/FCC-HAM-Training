@@ -3,25 +3,22 @@ package com.shriverde.amateurradioexamcoach.ui
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
-import android.graphics.BitmapFactory
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.foundation.Image
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -32,6 +29,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -40,6 +38,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,8 +50,8 @@ import androidx.compose.ui.unit.dp
 import com.shriverde.amateurradioexamcoach.data.ExamQuestion
 import com.shriverde.amateurradioexamcoach.data.LicenseElement
 import com.shriverde.amateurradioexamcoach.data.QuestionPool
-import java.io.IOException
-import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 
 @Composable
 fun HomeScreen(
@@ -65,11 +65,17 @@ fun HomeScreen(
     val dashboard by viewModel.dashboard.collectAsState()
     val poolState by viewModel.poolState.collectAsState()
     val scroll = rememberScrollState()
+    var readinessElement by rememberSaveable { mutableStateOf(LicenseElement.TECHNICIAN) }
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(scroll).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+        Button(onClick = onStudy, modifier = Modifier.fillMaxWidth()) { Text("Study") }
+        OutlinedButton(onClick = onExam, modifier = Modifier.fillMaxWidth()) { Text("Timed mock exam") }
+        OutlinedButton(onClick = onMissed, modifier = Modifier.fillMaxWidth()) {
+            Text("Missed & review questions (${(dashboard.missedQuestionIds + dashboard.markedQuestionIds).size})")
+        }
         Text("Your study dashboard", style = MaterialTheme.typography.headlineSmall)
         if (poolState.isLoading) {
             Text("Loading official question pools…")
@@ -98,7 +104,7 @@ fun HomeScreen(
             }
             Text("Progress by license element", style = MaterialTheme.typography.titleLarge)
             dashboard.elementAccuracy.forEach { area ->
-                val count = poolState.pools[area.element]?.questions?.size ?: 0
+                val count = poolState.pools[area.element]?.activeQuestions?.size ?: 0
                 ProgressCard(
                     area.label,
                     area.uniqueQuestions,
@@ -106,21 +112,28 @@ fun HomeScreen(
                     area.accuracy,
                 )
             }
-            Text("Suggested next topics", style = MaterialTheme.typography.titleLarge)
-            val weakAreas = dashboard.subelementAccuracy.filter { it.attempted > 0 }.take(4)
-            if (weakAreas.isEmpty()) {
-                Text("Start a practice session to get personalized topic suggestions.")
-            } else {
-                weakAreas.forEach { area ->
-                    Text("${area.label}: ${(area.accuracy * 100).toInt()}% accuracy (${area.attempted} attempts)")
-                }
-            }
-            Text("Accuracy by subelement", style = MaterialTheme.typography.titleLarge)
-            if (dashboard.subelementAccuracy.isEmpty()) {
-                Text("Subelement scores appear after your first attempt.")
-            } else {
-                dashboard.subelementAccuracy.forEach { area ->
-                    Text("${area.label}: ${(area.accuracy * 100).toInt()}% (${area.attempted} attempts)")
+            Text("Subelement Readiness", style = MaterialTheme.typography.titleLarge)
+            Text("40% pool coverage · 60% answer accuracy")
+            LicenseFilters(readinessElement) { readinessElement = it }
+            dashboard.subelementReadiness.filter { it.element == readinessElement }.forEach { area ->
+                Card {
+                    Column(
+                        Modifier.fillMaxWidth().padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(area.subelementCode, style = MaterialTheme.typography.titleMedium)
+                        LinearProgressIndicator(progress = { area.readiness }, modifier = Modifier.fillMaxWidth())
+                        Text(
+                            "${(area.readiness * 100).roundToInt()}% ready · " +
+                                "${area.seen}/${area.available} seen · ${(area.accuracy * 100).roundToInt()}% accuracy",
+                        )
+                        if (area.weakGroups.isNotEmpty()) {
+                            Text(
+                                "Weak groups: ${area.weakGroups.joinToString()}",
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
                 }
             }
             Text("Recent sessions", style = MaterialTheme.typography.titleLarge)
@@ -138,12 +151,6 @@ fun HomeScreen(
             }
         }
 
-        Text("Study", style = MaterialTheme.typography.titleLarge)
-        Button(onClick = onStudy, modifier = Modifier.fillMaxWidth()) { Text("Study or random practice") }
-        OutlinedButton(onClick = onExam, modifier = Modifier.fillMaxWidth()) { Text("Exam simulation") }
-        OutlinedButton(onClick = onMissed, modifier = Modifier.fillMaxWidth()) {
-            Text("Missed & review questions (${(dashboard.missedQuestionIds + dashboard.markedQuestionIds).size})")
-        }
         OutlinedButton(onClick = onPools, modifier = Modifier.fillMaxWidth()) { Text("Pool information") }
         OutlinedButton(onClick = onSettings, modifier = Modifier.fillMaxWidth()) { Text("Settings & data") }
         Spacer(Modifier.height(8.dp))
@@ -177,15 +184,22 @@ private fun ProgressCard(title: String, attempted: Int, available: Int, accuracy
 
 @Composable
 fun StudySetupScreen(viewModel: CoachViewModel, onStart: () -> Unit) {
-    var mode by remember { mutableStateOf(PracticeMode.TOPIC) }
-    var element by remember { mutableStateOf(LicenseElement.TECHNICIAN) }
+    var mode by rememberSaveable { mutableStateOf(PracticeMode.TOPIC) }
+    var element by rememberSaveable { mutableStateOf(LicenseElement.TECHNICIAN) }
     var selectedTopics by remember { mutableStateOf(emptySet<String>()) }
-    var questionCount by remember { mutableStateOf(10) }
+    var questionCount by rememberSaveable { mutableStateOf(10) }
+    var starting by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val pools by viewModel.poolState.collectAsState()
-    val topics = pools.pools[element]?.questions.orEmpty().distinctBy { it.topicId }.sortedBy { it.topicId }
+    val shuffle by viewModel.shuffleChoices.collectAsState()
+    val topics = pools.pools[element]?.activeQuestions.orEmpty().distinctBy { it.topicId }.sortedBy { it.topicId }
     SetupContent(
         title = "Choose what to practice",
-        description = "Study one topic at a time or make a random question set. Leave topics unselected to include the full pool.",
+        description = if (mode == PracticeMode.SMART) {
+            "Review due cards first, then unseen questions. Leave topics unselected to use the full pool."
+        } else {
+            "Leave topics unselected to include the full pool."
+        },
         mode = mode,
         onMode = { mode = it },
         element = element,
@@ -198,50 +212,61 @@ fun StudySetupScreen(viewModel: CoachViewModel, onStart: () -> Unit) {
         onTopic = { topic ->
             selectedTopics = if (topic in selectedTopics) selectedTopics - topic else selectedTopics + topic
         },
-        showCount = mode == PracticeMode.RANDOM,
+        showCount = mode == PracticeMode.RANDOM || mode == PracticeMode.SMART,
         questionCount = questionCount,
         onQuestionCount = { questionCount = it },
+        shuffle = shuffle,
+        onShuffle = viewModel::setShuffleChoices,
         onStart = {
-            if (viewModel.startPractice(element, mode, selectedTopics, questionCount)) onStart()
+            starting = true
+            scope.launch {
+                try {
+                    if (viewModel.startPractice(element, mode, selectedTopics, questionCount)) onStart()
+                } finally {
+                    starting = false
+                }
+            }
         },
-        isLoading = pools.isLoading,
+        canStart = !starting && pools.pools[element] != null,
     )
 }
 
 @Composable
 fun ExamSetupScreen(viewModel: CoachViewModel, onStart: () -> Unit) {
-    var element by remember { mutableStateOf(LicenseElement.TECHNICIAN) }
-    var selectedTopics by remember { mutableStateOf(emptySet<String>()) }
+    var element by rememberSaveable { mutableStateOf(LicenseElement.TECHNICIAN) }
     val pools by viewModel.poolState.collectAsState()
-    val topics = pools.pools[element]?.questions.orEmpty().distinctBy { it.topicId }.sortedBy { it.topicId }
-    val selectedPool = pools.pools[element]
-    SetupContent(
-        title = "Exam simulation",
-        description = "A timed exam uses the official exam length and passing score. Answers and explanations stay hidden until submission.",
-        mode = PracticeMode.EXAM,
-        onMode = {},
-        element = element,
-        onElement = {
-            element = it
-            selectedTopics = emptySet()
-        },
-        topics = topics,
-        selectedTopics = selectedTopics,
-        onTopic = { topic ->
-            selectedTopics = if (topic in selectedTopics) selectedTopics - topic else selectedTopics + topic
-        },
-        showCount = false,
-        questionCount = 0,
-        onQuestionCount = {},
-        onStart = {
-            if (viewModel.startPractice(element, PracticeMode.EXAM, selectedTopics)) onStart()
-        },
-        isLoading = pools.isLoading,
-        details = selectedPool?.let {
-            "${element.examLength} questions · ${element.examMinutes} minutes · " +
-                "pass with ${element.passingScore} correct"
-        },
-    )
+    val scope = rememberCoroutineScope()
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Text("One question from each official exam group. Answer feedback appears after submission.")
+        Text("License element", style = MaterialTheme.typography.titleMedium)
+        LicenseFilters(element) { element = it }
+        Text("${element.examLength} questions · ${element.examMinutes} minutes · ${element.passingScore} correct to pass")
+        Button(
+            onClick = {
+                scope.launch {
+                    if (viewModel.startPractice(element, PracticeMode.EXAM)) onStart()
+                }
+            },
+            enabled = pools.pools[element] != null,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Start timed exam") }
+    }
+}
+
+@Composable
+internal fun LicenseFilters(element: LicenseElement, onElement: (LicenseElement) -> Unit) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        LicenseElement.entries.forEach { option ->
+            FilterChip(
+                selected = element == option,
+                onClick = { onElement(option) },
+                label = { Text(option.label) },
+            )
+        }
+    }
 }
 
 @Composable
@@ -259,19 +284,20 @@ private fun SetupContent(
     questionCount: Int,
     onQuestionCount: (Int) -> Unit,
     onStart: () -> Unit,
-    isLoading: Boolean,
-    details: String? = null,
+    canStart: Boolean,
+    shuffle: Boolean,
+    onShuffle: (Boolean) -> Unit,
 ) {
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        Text(title, style = MaterialTheme.typography.headlineSmall)
-        Text(description)
-        if (mode != PracticeMode.EXAM) {
+    Column(Modifier.fillMaxSize()) {
+        Column(
+            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Text(title, style = MaterialTheme.typography.headlineSmall)
+            Text(description)
             Text("Practice mode", style = MaterialTheme.typography.titleMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(PracticeMode.TOPIC, PracticeMode.RANDOM).forEach { option ->
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(PracticeMode.TOPIC, PracticeMode.RANDOM, PracticeMode.SMART).forEach { option ->
                     FilterChip(
                         selected = mode == option,
                         onClick = { onMode(option) },
@@ -279,55 +305,57 @@ private fun SetupContent(
                     )
                 }
             }
-        }
-        Text("License element", style = MaterialTheme.typography.titleMedium)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            LicenseElement.entries.forEach { option ->
-                FilterChip(
-                    selected = element == option,
-                    onClick = { onElement(option) },
-                    label = { Text(option.label) },
-                )
+            Text("License element", style = MaterialTheme.typography.titleMedium)
+            LicenseFilters(element, onElement)
+            Row(
+                Modifier.fillMaxWidth().sizeIn(minHeight = 48.dp)
+                    .toggleable(value = shuffle, role = Role.Switch, onValueChange = onShuffle),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Shuffle Answer Choices")
+                Switch(checked = shuffle, onCheckedChange = null)
             }
-        }
-        details?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
-        if (isLoading) {
-            Text("Loading available topics…")
-        } else {
-            Text("Optional topic filters", style = MaterialTheme.typography.titleMedium)
-            topics.forEach { question ->
-                val checked = question.topicId in selectedTopics
-                Row(
-                    Modifier.fillMaxWidth().sizeIn(minHeight = 56.dp)
-                        .selectable(
-                            selected = checked,
-                            role = Role.Checkbox,
-                            onClick = { onTopic(question.topicId) },
-                        ),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Checkbox(checked = checked, onCheckedChange = { onTopic(question.topicId) })
-                    Column {
-                        Text(question.topicId, fontWeight = FontWeight.SemiBold)
-                        Text(question.topic, style = MaterialTheme.typography.bodySmall)
+            if (showCount) {
+                Text("Question count", style = MaterialTheme.typography.titleMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(5, 10, 20, 50).forEach { count ->
+                        FilterChip(
+                            selected = questionCount == count,
+                            onClick = { onQuestionCount(count) },
+                            label = { Text("$count") },
+                        )
+                    }
+                }
+            }
+            if (topics.isNotEmpty()) {
+                Text("Optional topic filters", style = MaterialTheme.typography.titleMedium)
+                topics.forEach { question ->
+                    val checked = question.topicId in selectedTopics
+                    Row(
+                        Modifier.fillMaxWidth().sizeIn(minHeight = 56.dp)
+                            .selectable(
+                                selected = checked,
+                                role = Role.Checkbox,
+                                onClick = { onTopic(question.topicId) },
+                            ),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(checked = checked, onCheckedChange = { onTopic(question.topicId) })
+                        Column {
+                            Text(question.topicId, fontWeight = FontWeight.SemiBold)
+                            Text(question.topic, style = MaterialTheme.typography.bodySmall)
+                        }
                     }
                 }
             }
         }
-        if (showCount) {
-            Text("Question count", style = MaterialTheme.typography.titleMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(5, 10, 20, 50).forEach { count ->
-                    FilterChip(
-                        selected = questionCount == count,
-                        onClick = { onQuestionCount(count) },
-                        label = { Text("$count") },
-                    )
-                }
-            }
-        }
-        Button(onClick = onStart, enabled = !isLoading, modifier = Modifier.fillMaxWidth()) {
-            Text(if (mode == PracticeMode.EXAM) "Start timed exam" else "Start practice")
+        Button(
+            onClick = onStart,
+            enabled = canStart,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+        ) {
+            Text(if (mode == PracticeMode.SMART) "Start Daily Smart Queue" else "Start practice")
         }
     }
 }
@@ -342,16 +370,6 @@ fun QuestionScreen(
     val dashboard by viewModel.dashboard.collectAsState()
     val context = LocalContext.current
 
-    LaunchedEffect(practice?.sessionId, practice?.mode) {
-        val current = practice ?: return@LaunchedEffect
-        if (current.mode == PracticeMode.EXAM && !current.examSubmitted) {
-            while (viewModel.practice.value?.examSubmitted == false) {
-                delay(1_000)
-                viewModel.tickExamTimer()
-            }
-        }
-    }
-
     val state = practice
     if (state == null) {
         Column(Modifier.fillMaxSize().padding(20.dp)) {
@@ -365,11 +383,42 @@ fun QuestionScreen(
     }
     val question = state.currentQuestion
     val chosen = state.selectedAnswers[question.id]
+    val choices = state.currentChoices
+    var showGrid by rememberSaveable(state.sessionId) { mutableStateOf(false) }
+    var confirmSubmit by rememberSaveable(state.sessionId) { mutableStateOf(false) }
+    val scroll = rememberScrollState()
+    LaunchedEffect(state.sessionId, state.currentIndex) { scroll.scrollTo(0) }
+    if (showGrid) {
+        ExamQuestionGrid(
+            state = state,
+            onDismiss = { showGrid = false },
+            onQuestion = {
+                viewModel.goToExamQuestion(it)
+                showGrid = false
+            },
+        )
+    }
+    if (confirmSubmit) {
+        AlertDialog(
+            onDismissRequest = { confirmSubmit = false },
+            title = { Text("Submit exam?") },
+            text = { Text("${state.selectedAnswers.size} of ${state.questions.size} questions answered.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmSubmit = false
+                    viewModel.submitExam()
+                }) { Text("Submit exam") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmSubmit = false }) { Text("Keep working") }
+            },
+        )
+    }
     val locked = state.mode != PracticeMode.EXAM && state.isCurrentQuestionSubmitted
     val correct = state.isCurrentQuestionSubmitted && chosen == question.correctAnswer
 
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
+        Modifier.fillMaxSize().verticalScroll(scroll).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Text(
@@ -383,15 +432,23 @@ fun QuestionScreen(
                 color = if ((state.remainingSeconds ?: 0) < 300) MaterialTheme.colorScheme.error
                 else MaterialTheme.colorScheme.primary,
             )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { showGrid = true }) { Text("Question grid") }
+                FilterChip(
+                    selected = question.id in state.flaggedQuestionIds,
+                    onClick = viewModel::toggleExamFlag,
+                    label = { Text(if (question.id in state.flaggedQuestionIds) "Flagged" else "Flag question") },
+                )
+            }
         }
         Text(
             "Question ${state.currentIndex + 1} of ${state.questions.size} · ${question.id}",
             style = MaterialTheme.typography.labelLarge,
         )
-        Text(question.topic, style = MaterialTheme.typography.bodySmall)
+        if (state.mode != PracticeMode.EXAM) Text(question.topic, style = MaterialTheme.typography.bodySmall)
         Text(question.questionText, style = MaterialTheme.typography.titleLarge)
-        question.diagramAssetReference?.let { DiagramImage(it) }
-        question.choices.forEach { answer ->
+        DiagramPreview(question)
+        choices.forEachIndexed { index, answer ->
             Row(
                 Modifier.fillMaxWidth().sizeIn(minHeight = 56.dp)
                     .selectable(
@@ -408,7 +465,7 @@ fun QuestionScreen(
                     onClick = null,
                     enabled = !locked && !state.examSubmitted,
                 )
-                Text("${answer.label}. ${answer.text}", modifier = Modifier.padding(start = 8.dp))
+                Text("${displayLabel(index)}. ${answer.text}", modifier = Modifier.padding(start = 8.dp))
             }
         }
 
@@ -420,20 +477,16 @@ fun QuestionScreen(
                 ),
             ) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val correctChoice = question.choices.first { it.label == question.correctAnswer }
+                    val correctIndex = choices.indexOfFirst { it.label == question.correctAnswer }
+                    val selectedIndex = choices.indexOfFirst { it.label == chosen }
                     Text(
-                        if (correct) "Correct" else {
-                            "Not quite. The correct answer is ${correctChoice.label}. ${correctChoice.text}"
-                        },
+                        if (correct) "Correct" else "Incorrect",
                         style = MaterialTheme.typography.titleMedium,
                     )
-                    Text(
-                        "Your answer: " +
-                            (chosen?.let { label ->
-                                "$label. ${question.choices.first { it.label == label }.text}"
-                            } ?: "Not answered"),
-                    )
-                    Text("Correct answer: ${correctChoice.label}. ${correctChoice.text}")
+                    if (selectedIndex >= 0) {
+                        Text("Your answer: ${displayLabel(selectedIndex)}. ${choices[selectedIndex].text}")
+                    }
+                    Text("Correct answer: ${displayLabel(correctIndex)}. ${choices[correctIndex].text}")
                     question.explanation?.let { Text("Study explanation: $it") }
                         ?: Text("Study explanation: NCVEC does not publish an explanation for this question.")
                     Text("Official source: ${question.sourceUrl}", style = MaterialTheme.typography.bodySmall)
@@ -456,13 +509,7 @@ fun QuestionScreen(
                 OutlinedButton(onClick = viewModel::retryCurrentQuestion) { Text("Retry") }
             }
             OutlinedButton(onClick = viewModel::markCurrentForReview, modifier = Modifier.fillMaxWidth()) {
-                Text(
-                if (question.id in dashboard.markedQuestionIds) {
-                        "Remove review mark"
-                    } else {
-                        "Mark for review"
-                    },
-                )
+                Text(if (question.id in dashboard.markedQuestionIds) "Remove review mark" else "Mark for review")
             }
             OutlinedButton(
                 onClick = {
@@ -475,19 +522,17 @@ fun QuestionScreen(
         } else if (state.mode == PracticeMode.EXAM) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
-                    onClick = {
-                        viewModel.nextExamQuestion()
-                    },
+                    onClick = { viewModel.goToExamQuestion(state.currentIndex + 1) },
                     enabled = state.currentIndex < state.questions.lastIndex,
                     modifier = Modifier.weight(1f),
                 ) { Text("Next question") }
-                Button(onClick = viewModel::submitExam, modifier = Modifier.weight(1f)) {
+                Button(onClick = { confirmSubmit = true }, modifier = Modifier.weight(1f)) {
                     Text("Submit exam")
                 }
             }
             if (state.currentIndex > 0) {
                 OutlinedButton(
-                    onClick = { viewModel.previousQuestion() },
+                    onClick = { viewModel.goToExamQuestion(state.currentIndex - 1) },
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("Previous question") }
             }
@@ -553,6 +598,7 @@ private fun AnswerReviewCard(
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("${question.id} · ${question.topicId}", style = MaterialTheme.typography.labelLarge)
             Text(question.questionText, style = MaterialTheme.typography.titleMedium)
+            DiagramPreview(question)
             Text(
                 "Your answer: " + (selectedAnswer?.let { label ->
                     "$label. ${question.choices.first { it.label == label }.text}"
@@ -567,36 +613,15 @@ private fun AnswerReviewCard(
     }
 }
 
-@Composable
-private fun DiagramImage(reference: String) {
-    val context = LocalContext.current
-    val image = remember(reference) {
-        try {
-            context.assets.open("diagrams/$reference.png").use { stream ->
-                BitmapFactory.decodeStream(stream)?.asImageBitmap()
-            }
-        } catch (_: IOException) {
-            null
-        }
-    }
-    if (image == null) {
-        Text("The official diagram $reference is unavailable in this app build.")
-    } else {
-        Image(
-            bitmap = image,
-            contentDescription = "Official NCVEC diagram $reference",
-            contentScale = ContentScale.Fit,
-            modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
-        )
-    }
-}
+private fun displayLabel(index: Int): Char = 'A' + index
 
 @Composable
 fun MissedQuestionsScreen(viewModel: CoachViewModel, onStart: () -> Unit) {
     val dashboard by viewModel.dashboard.collectAsState()
     val pools by viewModel.poolState.collectAsState()
     val ids = dashboard.missedQuestionIds + dashboard.markedQuestionIds
-    val questions = pools.pools.values.flatMap { it.questions }.filter { it.id in ids }.sortedBy { it.id }
+    val scope = rememberCoroutineScope()
+    val questions = pools.pools.values.flatMap { it.activeQuestions }.filter { it.id in ids }.sortedBy { it.id }
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -612,7 +637,9 @@ fun MissedQuestionsScreen(viewModel: CoachViewModel, onStart: () -> Unit) {
                     Text("${element.label} · ${elementQuestions.size} questions", style = MaterialTheme.typography.titleMedium)
                     Button(
                         onClick = {
-                            if (viewModel.startPractice(element, PracticeMode.MISSED)) onStart()
+                            scope.launch {
+                                if (viewModel.startPractice(element, PracticeMode.MISSED)) onStart()
+                            }
                         },
                     ) { Text("Practice ${element.label} missed questions") }
                 }
@@ -654,7 +681,7 @@ private fun PoolCard(pool: QuestionPool) {
             Text("Effective ${pool.effectiveFrom} through ${pool.effectiveTo}")
             Text("Published errata applied through ${pool.errataAsOf}")
             Text("Status: Bundled offline pool")
-            Text("${pool.questions.size} active questions · ${pool.withdrawnQuestions.size} withdrawn")
+            Text("${pool.activeQuestions.size} active questions · ${pool.withdrawnQuestions.size} withdrawn")
             Text("Withdrawn questions are excluded from practice and exam simulations.")
             if (pool.withdrawnQuestions.isNotEmpty()) {
                 Text(

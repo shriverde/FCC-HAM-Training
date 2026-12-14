@@ -19,7 +19,10 @@ class ProgressRepository(private val dao: ProgressDao) {
         ProgressExport(attempts, markers, sessions)
     }
 
-    suspend fun recordAttempt(attempt: QuestionAttemptEntity) = dao.insertAttempt(attempt)
+    suspend fun attemptHistory() = dao.getAllAttempts()
+
+    suspend fun recordResults(attempts: List<QuestionAttemptEntity>, session: PracticeSessionEntity) =
+        dao.recordResults(attempts, session)
 
     suspend fun markForReview(questionId: String, element: String, markedAt: Long) =
         dao.saveReviewMarker(ReviewMarkerEntity(questionId, element, markedAt))
@@ -33,7 +36,8 @@ class ProgressRepository(private val dao: ProgressDao) {
     suspend fun exportAll() = ProgressExport(
         attempts = dao.getAllAttempts(),
         reviewMarkers = dao.getAllReviewMarkers(),
-        sessions = dao.getAllSessions(),
+        // Schema v1 readers on the main branch recognize RANDOM for mixed practice sessions.
+        sessions = dao.getAllSessions().map { if (it.mode == "SMART") it.copy(mode = "RANDOM") else it },
     )
 
     suspend fun importProgress(data: ProgressExport) {

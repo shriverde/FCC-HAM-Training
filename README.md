@@ -19,15 +19,17 @@ Command-line build and checks:
 python3 tools/build_pools.py --validate-only
 ```
 
-The Python pool tooling requires Python 3.10+, Poppler's `pdftotext`, and Pillow for regenerating diagrams. The Android Gradle build requires JDK 17 and Android SDK Platform 36. The project currently has no dedicated Kotlin unit-test sources; `testDebugUnitTest` is provided as the standard Gradle test task.
+The Python pool tooling requires Python 3.10+, Poppler's `pdftotext`, and Pillow for regenerating diagrams. The Android Gradle build requires JDK 17 and Android SDK Platform 36. `testDebugUnitTest` checks the bundled pools, mock-exam coverage, and spaced-repetition scheduling.
 
 ## Study features
 
 - Study by license element and subelement/topic, or choose random practice with an optional topic filter and question count.
 - Practice questions you answered incorrectly or marked for review.
-- Take a timed exam using the configured element exam length and passing score. Answers and explanations remain hidden until submission.
+- Take a timed mock exam with one question from each official exam group. Use the question grid to jump between questions and flag items. Answer feedback appears after submission.
+- Use Daily Smart Queue to review due cards before unseen questions. Study sessions can shuffle the display order of answers.
+- Open the offline RF Workbench from Study for circuit and RF calculators, FCC band privileges, and Q-code and phonetic drills. Tap a question figure to zoom.
 - Review your selected answer, correct answer, published study explanation (when available), and NCVEC source.
-- Track attempted-question coverage and accuracy by element and subelement, review recent sessions, and see suggested weak topics.
+- Track subelement readiness using 40% pool coverage and 60% answer accuracy. Review weak exam groups and recent sessions.
 - Store progress locally with Room. Export/import JSON or CSV through Android's Storage Access Framework; both replacing imported data and clearing progress require confirmation.
 
 Exam settings: Technician — 35 questions, 26 to pass, 35 minutes; General — 35, 26, 35 minutes; Amateur Extra — 50, 37, 50 minutes.
@@ -51,7 +53,7 @@ Pool PDFs are released into the public domain by the NCVEC Question Pool Committ
 
 ## Local data and privacy
 
-The Room database is named `amateur_radio_exam_coach.db` in Android's private app database directory; the exact path is available on the Settings screen. There is no Internet permission, no account, and no server-side study-data storage. Android app backup is disabled. User-selected export files are written only after choosing a destination in the system document picker.
+Android stores attempts and sessions in `amateur_radio_exam_coach.db` and review schedules in `ham_srs_progress.db` in the app’s private directory. Settings shows the progress database path. JSON and CSV exports retain the original format. On import the app rebuilds review schedules from the imported answer history. There is no Internet permission, no account, and no server-side study-data storage. Android app backup is disabled. User-selected export files are written only after choosing a destination in the system document picker.
 
 ## Project files
 

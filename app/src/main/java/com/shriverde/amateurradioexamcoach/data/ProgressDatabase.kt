@@ -51,7 +51,7 @@ interface ProgressDao {
     @Query("SELECT * FROM practice_sessions ORDER BY startedAt DESC LIMIT 10")
     fun observeRecentSessions(): Flow<List<PracticeSessionEntity>>
 
-    @Query("SELECT * FROM question_attempts ORDER BY attemptedAt DESC")
+    @Query("SELECT * FROM question_attempts ORDER BY attemptedAt DESC, attemptId DESC")
     suspend fun getAllAttempts(): List<QuestionAttemptEntity>
 
     @Query("SELECT * FROM review_markers ORDER BY markedAt DESC")
@@ -59,9 +59,6 @@ interface ProgressDao {
 
     @Query("SELECT * FROM practice_sessions ORDER BY startedAt DESC")
     suspend fun getAllSessions(): List<PracticeSessionEntity>
-
-    @Insert
-    suspend fun insertAttempt(attempt: QuestionAttemptEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun saveReviewMarker(marker: ReviewMarkerEntity)
@@ -89,6 +86,12 @@ interface ProgressDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun importSessions(items: List<PracticeSessionEntity>)
+
+    @Transaction
+    suspend fun recordResults(attempts: List<QuestionAttemptEntity>, session: PracticeSessionEntity) {
+        importAttempts(attempts)
+        saveSession(session)
+    }
 
     @Transaction
     suspend fun replaceProgress(

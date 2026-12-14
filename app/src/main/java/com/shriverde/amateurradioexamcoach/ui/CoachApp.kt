@@ -1,17 +1,23 @@
 package com.shriverde.amateurradioexamcoach.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.layout.padding
 import androidx.navigation.compose.NavHost
@@ -27,6 +33,34 @@ fun CoachApp(viewModel: CoachViewModel) {
     val route = navEntry?.destination?.route ?: "home"
     val snackbarHost = remember { SnackbarHostState() }
     val notice by viewModel.notice.collectAsState()
+    val practice by viewModel.practice.collectAsState()
+    val hasWorkbench = route == "study" ||
+        (route == "question" && practice?.let { it.mode != PracticeMode.EXAM } == true)
+    val examInProgress = route == "question" &&
+        practice?.let { it.mode == PracticeMode.EXAM && !it.examSubmitted } == true
+    var showWorkbench by rememberSaveable(route) { mutableStateOf(false) }
+    var showExitExam by rememberSaveable(practice?.sessionId) { mutableStateOf(false) }
+    BackHandler(enabled = examInProgress) { showExitExam = true }
+    if (examInProgress && showExitExam) {
+        AlertDialog(
+            onDismissRequest = { showExitExam = false },
+            title = { Text("Leave timed exam?") },
+            text = { Text("Leaving ends this exam and discards its answers.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showExitExam = false
+                    viewModel.abandonExam()
+                    navController.popBackStack()
+                }) { Text("Leave exam") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showExitExam = false }) { Text("Keep working") }
+            },
+        )
+    }
+    if (hasWorkbench && showWorkbench) {
+        RfWorkbenchModalSheet(onDismiss = { showWorkbench = false })
+    }
 
     LaunchedEffect(notice) {
         notice?.let {
@@ -38,10 +72,23 @@ fun CoachApp(viewModel: CoachViewModel) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(routeTitle(route)) },
+                title = {
+                    Text(if (route == "question" && practice?.mode == PracticeMode.EXAM) {
+                        "Timed mock exam"
+                    } else {
+                        routeTitle(route)
+                    })
+                },
+                actions = {
+                    if (hasWorkbench) {
+                        TextButton(onClick = { showWorkbench = true }) { Text("RF Workbench") }
+                    }
+                },
                 navigationIcon = {
                     if (route != "home") {
-                        IconButton(onClick = { navController.popBackStack() }) {
+                        IconButton(onClick = {
+                            if (examInProgress) showExitExam = true else navController.popBackStack()
+                        }) {
                             Text("Back", style = androidx.compose.material3.MaterialTheme.typography.labelLarge)
                         }
                     }
@@ -102,7 +149,7 @@ fun CoachApp(viewModel: CoachViewModel) {
 
 private fun routeTitle(route: String): String = when (route) {
     "study" -> "Study setup"
-    "examSetup" -> "Exam simulation"
+    "examSetup" -> "Timed mock exam"
     "question" -> "Practice"
     "examResults" -> "Exam results"
     "missed" -> "Missed questions"

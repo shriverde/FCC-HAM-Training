@@ -5,6 +5,8 @@ import androidx.room.Room
 import com.shriverde.amateurradioexamcoach.data.CoachDatabase
 import com.shriverde.amateurradioexamcoach.data.ProgressRepository
 import com.shriverde.amateurradioexamcoach.data.QuestionPoolRepository
+import com.shriverde.amateurradioexamcoach.data.SrsDatabase
+import com.shriverde.amateurradioexamcoach.data.SrsRepository
 
 class CoachApplication : Application() {
     lateinit var container: AppContainer
@@ -17,9 +19,16 @@ class CoachApplication : Application() {
             CoachDatabase::class.java,
             CoachDatabase.DATABASE_NAME,
         ).build()
+        val srsDatabase = Room.databaseBuilder(
+            applicationContext,
+            SrsDatabase::class.java,
+            SrsDatabase.DATABASE_NAME,
+        ).build()
+        val progress = ProgressRepository(database.progressDao())
         container = AppContainer(
             poolRepository = QuestionPoolRepository(assets),
-            progressRepository = ProgressRepository(database.progressDao()),
+            progressRepository = progress,
+            srsRepository = SrsRepository(srsDatabase.srsDao(), progress),
         )
     }
 }
@@ -27,4 +36,5 @@ class CoachApplication : Application() {
 data class AppContainer(
     val poolRepository: QuestionPoolRepository,
     val progressRepository: ProgressRepository,
+    val srsRepository: SrsRepository,
 )

@@ -5,12 +5,14 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 
-class QuestionPoolRepository(private val assets: AssetManager) {
+class QuestionPoolRepository internal constructor(private val readAsset: (String) -> String) {
+    constructor(assets: AssetManager) : this({ path ->
+        assets.open(path).bufferedReader().use { it.readText() }
+    })
+
     fun loadPools(): Map<LicenseElement, QuestionPool> = LicenseElement.entries.associateWith { element ->
         try {
-            assets.open("pools/${element.assetName}").bufferedReader().use { reader ->
-                parsePool(JSONObject(reader.readText()), element)
-            }
+            parsePool(JSONObject(readAsset("pools/${element.assetName}")), element)
         } catch (exception: IOException) {
             throw IllegalStateException(
                 "The ${element.label} question pool is missing. Reinstall the app or replace " +
@@ -42,6 +44,7 @@ class QuestionPoolRepository(private val assets: AssetManager) {
         val questions = buildList {
             for (index in 0 until questionsJson.length()) {
                 val item = questionsJson.getJSONObject(index)
+                if (item.getBoolean("withdrawn")) continue
                 val itemElement = LicenseElement.fromId(item.getString("element"))
                     ?: error("Unknown license element in ${item.getString("id")}.")
                 val choicesJson = item.getJSONArray("choices")
@@ -72,7 +75,7 @@ class QuestionPoolRepository(private val assets: AssetManager) {
                         ?.toString()
                         ?.takeIf { it.isNotBlank() },
                     sourceUrl = item.getString("sourceUrl"),
-                    withdrawn = item.getBoolean("withdrawn"),
+                    withdrawn = false,
                 )
                 require(question.element == expectedElement) { "Question ${question.id} is in the wrong pool." }
                 require(question.poolVersion == version) { "Question ${question.id} has a different pool version." }
@@ -100,11 +103,9 @@ class QuestionPoolRepository(private val assets: AssetManager) {
                 require(question.choices.all { it.text.isNotBlank() } && question.sourceUrl.isNotBlank()) {
                     "Question ${question.id} is missing an answer or source."
                 }
-                require(!question.withdrawn) { "Withdrawn questions must not be included for practice." }
                 add(question)
             }
         }
-        require(questions.isNotEmpty()) { "The pool contains no practice questions." }
         require(questions.map { it.id }.distinct().size == questions.size) { "The pool has duplicate question IDs." }
 
         val withdrawnJson = json.getJSONArray("withdrawnQuestions")
@@ -130,10 +131,6 @@ class QuestionPoolRepository(private val assets: AssetManager) {
         require(withdrawn.map { it.id }.distinct().size == withdrawn.size) {
             "The pool has duplicate withdrawal notices."
         }
-        require(withdrawn.none { notice -> questions.any { it.id == notice.id } }) {
-            "Withdrawn question IDs must not also appear in practice questions."
-        }
-
         return QuestionPool(
             element = expectedElement,
             version = version,
@@ -144,7 +141,7 @@ class QuestionPoolRepository(private val assets: AssetManager) {
             pdfUrl = json.getString("pdfUrl"),
             questions = questions,
             withdrawnQuestions = withdrawn,
-        )
+        ).also { require(it.activeQuestions.isNotEmpty()) { "The pool contains no active questions." } }
     }
 
     private fun elementPrefix(element: LicenseElement): String = when (element) {

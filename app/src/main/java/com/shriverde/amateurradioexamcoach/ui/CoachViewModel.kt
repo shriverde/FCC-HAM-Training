@@ -3,20 +3,27 @@ package com.shriverde.amateurradioexamcoach.ui
 import android.app.Application
 import android.database.sqlite.SQLiteException
 import android.net.Uri
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.shriverde.amateurradioexamcoach.CoachApplication
+import com.shriverde.amateurradioexamcoach.data.AnswerChoice
 import com.shriverde.amateurradioexamcoach.data.ExamQuestion
 import com.shriverde.amateurradioexamcoach.data.LicenseElement
+import com.shriverde.amateurradioexamcoach.data.MockExamGenerator
 import com.shriverde.amateurradioexamcoach.data.PracticeSessionEntity
 import com.shriverde.amateurradioexamcoach.data.ProgressExport
 import com.shriverde.amateurradioexamcoach.data.QuestionAttemptEntity
 import com.shriverde.amateurradioexamcoach.data.QuestionPool
-import com.shriverde.amateurradioexamcoach.data.ReviewMarkerEntity
+import com.shriverde.amateurradioexamcoach.data.Sm2Scheduler
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONException
 import java.io.IOException
@@ -26,7 +33,8 @@ enum class PracticeMode(val label: String) {
     TOPIC("Study by topic"),
     RANDOM("Random practice"),
     MISSED("Missed questions"),
-    EXAM("Exam simulation"),
+    SMART("Daily Smart Queue"),
+    EXAM("Timed mock exam"),
 }
 
 data class PoolScreenState(
@@ -41,6 +49,8 @@ data class PracticeState(
     val element: LicenseElement,
     val questions: List<ExamQuestion>,
     val startedAt: Long,
+    val choiceOrder: Map<String, List<AnswerChoice>> = emptyMap(),
+    val flaggedQuestionIds: Set<String> = emptySet(),
     val selectedAnswers: Map<String, String> = emptyMap(),
     val submittedQuestionIds: Set<String> = emptySet(),
     val currentIndex: Int = 0,
@@ -53,6 +63,9 @@ data class PracticeState(
 ) {
     val currentQuestion: ExamQuestion
         get() = questions[currentIndex]
+
+    val currentChoices: List<AnswerChoice>
+        get() = choiceOrder[currentQuestion.id] ?: currentQuestion.choices
 
     val isCurrentQuestionSubmitted: Boolean
         get() = currentQuestion.id in submittedQuestionIds
@@ -69,13 +82,25 @@ data class AreaAccuracy(
         get() = if (attempted == 0) 0f else correct.toFloat() / attempted
 }
 
+data class SubelementReadiness(
+    val element: LicenseElement,
+    val subelementCode: String,
+    val seen: Int,
+    val available: Int,
+    val accuracy: Float,
+    val weakGroups: List<String>,
+) {
+    val coverage: Float get() = seen.toFloat() / available
+    val readiness: Float get() = 0.4f * coverage + 0.6f * accuracy
+}
+
 data class DashboardSummary(
     val attemptedQuestions: Int = 0,
     val uniqueQuestions: Int = 0,
     val availableQuestions: Int = 0,
     val correctAttempts: Int = 0,
     val elementAccuracy: List<AreaAccuracy> = emptyList(),
-    val subelementAccuracy: List<AreaAccuracy> = emptyList(),
+    val subelementReadiness: List<SubelementReadiness> = emptyList(),
     val recentSessions: List<PracticeSessionEntity> = emptyList(),
     val missedQuestionIds: Set<String> = emptySet(),
     val markedQuestionIds: Set<String> = emptySet(),
@@ -98,6 +123,12 @@ class CoachViewModel(application: Application) : AndroidViewModel(application) {
     private val _notice = MutableStateFlow<String?>(null)
     val notice = _notice.asStateFlow()
 
+    private val preferences = application.getSharedPreferences("study_settings", Application.MODE_PRIVATE)
+    private val _shuffleChoices = MutableStateFlow(preferences.getBoolean("shuffle_choices", false))
+    val shuffleChoices = _shuffleChoices.asStateFlow()
+
+    private val progressWrites = Mutex()
+    private var examTimer: Job? = null
     private var currentProgress = ProgressExport(emptyList(), emptyList(), emptyList())
 
     init {
@@ -106,6 +137,7 @@ class CoachViewModel(application: Application) : AndroidViewModel(application) {
                 val loaded = withContext(Dispatchers.IO) { container.poolRepository.loadPools() }
                 _poolState.value = PoolScreenState(pools = loaded, isLoading = false)
                 refreshDashboard(currentProgress)
+                synchronizeCards()
             } catch (exception: IllegalStateException) {
                 _poolState.value = PoolScreenState(
                     isLoading = false,
@@ -118,6 +150,7 @@ class CoachViewModel(application: Application) : AndroidViewModel(application) {
                 container.progressRepository.progress.collect { progress ->
                     currentProgress = progress
                     refreshDashboard(progress)
+                    synchronizeCards()
                 }
             } catch (exception: SQLiteException) {
                 _notice.value = "Local study progress could not be read: ${exception.message ?: "database error"}"
@@ -135,7 +168,24 @@ class CoachViewModel(application: Application) : AndroidViewModel(application) {
         _notice.value = message
     }
 
-    fun startPractice(
+    fun setShuffleChoices(enabled: Boolean) {
+        _shuffleChoices.value = enabled
+        preferences.edit().putBoolean("shuffle_choices", enabled).apply()
+    }
+
+    private suspend fun synchronizeCards() {
+        val pools = _poolState.value.pools.values
+        if (pools.isEmpty()) return
+        try {
+            container.srsRepository.synchronize(pools)
+        } catch (exception: SQLiteException) {
+            _notice.value = "Smart Queue progress could not be saved: ${exception.message ?: "database error"}"
+        } catch (exception: IllegalStateException) {
+            _notice.value = "Smart Queue progress could not be saved: ${exception.message ?: "database error"}"
+        }
+    }
+
+    suspend fun startPractice(
         element: LicenseElement,
         mode: PracticeMode,
         topicIds: Set<String> = emptySet(),
@@ -146,56 +196,67 @@ class CoachViewModel(application: Application) : AndroidViewModel(application) {
             _notice.value = "The ${element.label} pool is not available."
             return false
         }
-        val eligible = pool.questions.filter { question ->
-            !question.withdrawn && (topicIds.isEmpty() || question.topicId in topicIds)
+        val eligible = pool.activeQuestions.filter { question ->
+            topicIds.isEmpty() || question.groupCode in topicIds
         }
-        val candidates = if (mode == PracticeMode.MISSED) {
-            val missedIds = _dashboard.value.missedQuestionIds + _dashboard.value.markedQuestionIds
-            eligible.filter { it.id in missedIds }
-        } else {
-            eligible
+        val questions = try {
+            when (mode) {
+                PracticeMode.TOPIC -> eligible.sortedBy { it.id }
+                PracticeMode.RANDOM -> eligible.shuffled().take(questionCount.coerceAtLeast(1))
+                PracticeMode.MISSED -> {
+                    val missedIds = _dashboard.value.missedQuestionIds + _dashboard.value.markedQuestionIds
+                    eligible.filter { it.id in missedIds }.shuffled()
+                }
+                PracticeMode.EXAM -> MockExamGenerator.generate(pool)
+                PracticeMode.SMART -> {
+                    val cards = progressWrites.withLock {
+                        container.srsRepository.synchronize(_poolState.value.pools.values)
+                    }
+                    Sm2Scheduler.dailyQueue(eligible, cards, System.currentTimeMillis())
+                        .take(questionCount.coerceAtLeast(1))
+                }
+            }
+        } catch (exception: IllegalArgumentException) {
+            _notice.value = exception.message
+            return false
+        } catch (exception: IllegalStateException) {
+            _notice.value = "Smart Queue progress could not be read: ${exception.message ?: "database error"}"
+            return false
+        } catch (exception: SQLiteException) {
+            _notice.value = "Smart Queue progress could not be read: ${exception.message ?: "database error"}"
+            return false
         }
-        val required = if (mode == PracticeMode.EXAM) element.examLength else 1
-        if (candidates.size < required) {
-            _notice.value = if (mode == PracticeMode.EXAM) {
-                "The selected topics contain fewer than ${element.examLength} active questions. Clear topic filters to start an exam."
+        if (questions.isEmpty()) {
+            _notice.value = if (mode == PracticeMode.SMART) {
+                "No reviews are due and no unseen questions remain for this selection."
             } else {
                 "No eligible questions are available for this selection."
             }
             return false
         }
 
-        val ordered = when (mode) {
-            PracticeMode.TOPIC -> candidates.sortedBy { it.id }
-            PracticeMode.RANDOM, PracticeMode.MISSED, PracticeMode.EXAM -> candidates.shuffled()
-        }
-        val questions = if (mode == PracticeMode.TOPIC || mode == PracticeMode.MISSED) {
-            ordered
-        } else {
-            ordered.take(if (mode == PracticeMode.EXAM) element.examLength else questionCount.coerceAtLeast(1))
-        }
         val now = System.currentTimeMillis()
+        val isExam = mode == PracticeMode.EXAM
         val state = PracticeState(
             sessionId = UUID.randomUUID().toString(),
             mode = mode,
             element = element,
             questions = questions,
             startedAt = now,
-            remainingSeconds = if (mode == PracticeMode.EXAM) element.examMinutes * 60 else null,
+            choiceOrder = if (!isExam && shuffleChoices.value) {
+                questions.associate { it.id to it.choices.shuffled() }
+            } else {
+                emptyMap()
+            },
+            remainingSeconds = if (isExam) element.examMinutes * 60 else null,
         )
         _practice.value = state
-        viewModelScope.launch(Dispatchers.IO) {
+        examTimer?.cancel()
+        if (isExam) startExamTimer(state)
+        viewModelScope.launch {
             persistProgress("Practice session could not be saved") {
                 container.progressRepository.saveSession(
-                    PracticeSessionEntity(
-                        sessionId = state.sessionId,
-                        mode = mode.name,
-                        element = element.id,
-                        startedAt = now,
-                        finishedAt = null,
-                        score = 0,
-                        totalQuestions = if (mode == PracticeMode.EXAM) element.examLength else 0,
-                    ),
+                    state.toSession(finishedAt = null).copy(totalQuestions = if (isExam) questions.size else 0),
                 )
             }
         }
@@ -222,10 +283,11 @@ class CoachViewModel(application: Application) : AndroidViewModel(application) {
             correctCount = state.correctCount + if (attempt.isCorrect) 1 else 0,
         )
         _practice.value = updated
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch {
             persistProgress("This answer could not be saved to local progress") {
-                container.progressRepository.recordAttempt(attempt)
-                container.progressRepository.saveSession(updated.toSession(finishedAt = null))
+                container.progressRepository.recordResults(
+                    listOf(attempt), updated.toSession(finishedAt = null),
+                )
             }
         }
     }
@@ -250,28 +312,41 @@ class CoachViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun nextExamQuestion() {
+    fun goToExamQuestion(index: Int) {
+        val state = _practice.value ?: return
+        if (state.mode != PracticeMode.EXAM || state.examSubmitted || index !in state.questions.indices) return
+        _practice.value = state.copy(currentIndex = index)
+    }
+
+    fun abandonExam() {
         val state = _practice.value ?: return
         if (state.mode != PracticeMode.EXAM || state.examSubmitted) return
-        if (state.currentIndex < state.questions.lastIndex) {
-            _practice.value = state.copy(currentIndex = state.currentIndex + 1)
-        }
+        examTimer?.cancel()
+        _practice.value = null
     }
 
-    fun previousQuestion() {
+    fun toggleExamFlag() {
         val state = _practice.value ?: return
-        if (state.mode == PracticeMode.EXAM && !state.examSubmitted && state.currentIndex > 0) {
-            _practice.value = state.copy(currentIndex = state.currentIndex - 1)
-        }
+        if (state.mode != PracticeMode.EXAM || state.examSubmitted) return
+        val id = state.currentQuestion.id
+        val flags = state.flaggedQuestionIds
+        _practice.value = state.copy(flaggedQuestionIds = if (id in flags) flags - id else flags + id)
     }
 
-    fun tickExamTimer() {
-        val state = _practice.value ?: return
-        if (state.mode != PracticeMode.EXAM || state.examSubmitted || state.remainingSeconds == null) return
-        if (state.remainingSeconds <= 1) {
-            submitExam()
-        } else {
-            _practice.value = state.copy(remainingSeconds = state.remainingSeconds - 1)
+    private fun startExamTimer(exam: PracticeState) {
+        val deadline = SystemClock.elapsedRealtime() + exam.element.examMinutes * 60_000L
+        examTimer = viewModelScope.launch {
+            while (true) {
+                val state = _practice.value ?: break
+                if (state.sessionId != exam.sessionId || state.examSubmitted) break
+                val remainingMs = deadline - SystemClock.elapsedRealtime()
+                if (remainingMs <= 0L) {
+                    submitExam()
+                    break
+                }
+                _practice.value = state.copy(remainingSeconds = ((remainingMs + 999) / 1_000).toInt())
+                delay((remainingMs - 1) % 1_000 + 1)
+            }
         }
     }
 
@@ -288,14 +363,17 @@ class CoachViewModel(application: Application) : AndroidViewModel(application) {
             examSubmitted = true,
             examScore = score,
             remainingSeconds = 0,
-            answeredCount = attempts.size,
+            answeredCount = state.selectedAnswers.size,
             correctCount = score,
         )
         _practice.value = finished
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch {
             persistProgress("Exam results could not be saved to local progress") {
-                attempts.forEach { container.progressRepository.recordAttempt(it) }
-                container.progressRepository.saveSession(finished.toSession(finishedAt = System.currentTimeMillis()))
+                container.progressRepository.recordResults(
+                    attempts,
+                    finished.toSession(finishedAt = attempts.first().attemptedAt)
+                        .copy(totalQuestions = finished.questions.size),
+                )
             }
         }
     }
@@ -304,7 +382,7 @@ class CoachViewModel(application: Application) : AndroidViewModel(application) {
         val state = _practice.value ?: return
         val question = state.currentQuestion
         val alreadyMarked = question.id in _dashboard.value.markedQuestionIds
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch {
             persistProgress("The review mark could not be saved") {
                 if (alreadyMarked) {
                     container.progressRepository.unmarkForReview(question.id)
@@ -324,7 +402,7 @@ class CoachViewModel(application: Application) : AndroidViewModel(application) {
         if (state.mode == PracticeMode.EXAM || state.finished) return
         val finished = state.copy(finished = true)
         _practice.value = finished
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch {
             persistProgress("Practice result could not be saved") {
                 container.progressRepository.saveSession(
                     finished.toSession(finishedAt = System.currentTimeMillis()),
@@ -335,7 +413,7 @@ class CoachViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun persistProgress(label: String, action: suspend () -> Unit) {
         try {
-            action()
+            progressWrites.withLock { action() }
         } catch (exception: SQLiteException) {
             _notice.value = "$label: ${exception.message ?: "database error"}"
         } catch (exception: IllegalStateException) {
@@ -346,7 +424,7 @@ class CoachViewModel(application: Application) : AndroidViewModel(application) {
     fun clearProgress() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                container.progressRepository.clearProgress()
+                progressWrites.withLock { container.progressRepository.clearProgress() }
                 _notice.value = "Local study progress cleared."
             } catch (exception: IllegalStateException) {
                 _notice.value = "Progress could not be cleared: ${exception.message ?: "database error"}"
@@ -386,7 +464,7 @@ class CoachViewModel(application: Application) : AndroidViewModel(application) {
                     ?: throw IOException("The selected document could not be opened.")
                 val repository = container.progressRepository
                 val imported = if (isCsv) repository.fromCsv(content) else repository.fromJson(content)
-                repository.importProgress(imported)
+                progressWrites.withLock { repository.importProgress(imported) }
                 _notice.value = "Progress imported successfully."
             } catch (exception: IOException) {
                 _notice.value = "Progress import failed: ${exception.message ?: "file access error"}"
@@ -426,29 +504,34 @@ class CoachViewModel(application: Application) : AndroidViewModel(application) {
                 uniqueQuestions = relevant.map { it.questionId }.distinct().size,
             )
         }
-        val attemptsBySubelement = attempts.groupBy { it.element to it.subelement }
-        val subelementKeys = pools.values.flatMap { pool ->
-            pool.questions.map { pool.element.id to it.subelement }
-        }.distinct()
-        val subelementStats = subelementKeys.mapNotNull { key ->
-            val element = LicenseElement.fromId(key.first) ?: return@mapNotNull null
-            val values = attemptsBySubelement[key].orEmpty()
-            AreaAccuracy(
-                label = "${element.label} ${key.second}",
+        val activeQuestions = pools.values.flatMap { it.activeQuestions }
+        val answeredById = attempts.filter { it.selectedAnswer.isNotEmpty() }.groupBy { it.questionId }
+        val subelementStats = activeQuestions.groupBy { it.subelement }.map { (code, questions) ->
+            val element = questions.first().element
+            val passingAccuracy = element.passingScore.toFloat() / element.examLength
+            val answers = questions.flatMap { answeredById[it.id].orEmpty() }
+            val weakGroups = questions.groupBy { it.groupCode }.mapNotNull { (group, members) ->
+                val groupAnswers = members.flatMap { answeredById[it.id].orEmpty() }
+                if (groupAnswers.isEmpty()) return@mapNotNull null
+                val accuracy = groupAnswers.count { it.isCorrect }.toFloat() / groupAnswers.size
+                if (accuracy < passingAccuracy) group to accuracy else null
+            }.sortedBy { it.second }.map { it.first }
+            SubelementReadiness(
                 element = element,
-                attempted = values.size,
-                correct = values.count { it.isCorrect },
-                uniqueQuestions = values.map { it.questionId }.distinct().size,
+                subelementCode = code,
+                seen = questions.count { it.id in answeredById },
+                available = questions.size,
+                accuracy = if (answers.isEmpty()) 0f else answers.count { it.isCorrect }.toFloat() / answers.size,
+                weakGroups = weakGroups,
             )
-        }.sortedBy { it.accuracy }
-        val totalAvailable = pools.values.sumOf { it.questions.size }
+        }.sortedBy { it.readiness }
         _dashboard.value = DashboardSummary(
             attemptedQuestions = attempts.size,
             uniqueQuestions = attempts.map { it.questionId }.distinct().size,
-            availableQuestions = totalAvailable,
+            availableQuestions = activeQuestions.size,
             correctAttempts = attempts.count { it.isCorrect },
             elementAccuracy = elementStats,
-            subelementAccuracy = subelementStats,
+            subelementReadiness = subelementStats,
             recentSessions = progress.sessions,
             missedQuestionIds = attempts.filterNot { it.isCorrect }.map { it.questionId }.toSet(),
             markedQuestionIds = progress.reviewMarkers.map { it.questionId }.toSet(),

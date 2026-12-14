@@ -35,7 +35,10 @@ data class ExamQuestion(
     val diagramAssetReference: String?,
     val sourceUrl: String,
     val withdrawn: Boolean,
-)
+) {
+    val groupCode: String get() = id.take(3)
+    val diagramAssetPath: String? get() = diagramAssetReference?.let { "diagrams/$it.png" }
+}
 
 data class WithdrawnQuestion(
     val id: String,
@@ -54,4 +57,8 @@ data class QuestionPool(
     val pdfUrl: String,
     val questions: List<ExamQuestion>,
     val withdrawnQuestions: List<WithdrawnQuestion>,
-)
+) {
+    val activeQuestions: List<ExamQuestion> = questions.filterNot { question ->
+        question.withdrawn || withdrawnQuestions.any { it.withdrawn && it.id == question.id }
+    }
+}
